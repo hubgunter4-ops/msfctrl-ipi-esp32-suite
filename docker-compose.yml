@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  ipi_msfctrl_api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ipi_msfctrl_api
+    environment:
+      - STORAGE_DIR=/app/storage
+    volumes:
+      - ipi_storage_data:/app/storage
+    restart: always
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  nginx:
+    image: nginx:alpine
+    container_name: ipi_msfctrl_nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      ipi_msfctrl_api:
+        condition: service_healthy
+    restart: always
+
+volumes:
+  ipi_storage_data:
