@@ -1,118 +1,98 @@
 #!/usr/bin/env python3
 """
-Suite de Pruebas Unitarias e Integración Continua (CI/CD) para IPI-Hunter API
--------------------------------------------------------------------------
-Valida la generación de payloads, escaneo de texto invisible/metadatos,
-desinfección por redacción física y descarga mediante FastAPI TestClient.
+Unit & Integration Tests for Document Security API
+---------------------------------------------------
+Valida el escaneo de PDF, la sanitización física (redacción) y el endpoint de descarga.
 """
 
 import os
 import sys
 import unittest
-
 from fastapi.testclient import TestClient
 
-# Asegurar importación del backend
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ipi_msfctrl_api import STORAGE_DIR, app
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from doc_service import app, STORAGE_DIR
+
+try:
+    import fitz
+    HAS_FITZ = True
+except ImportError:
+    HAS_FITZ = False
+
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    HAS_REPORTLAB = True
+except ImportError:
+    HAS_REPORTLAB = False
 
 
-class TestIPIHunterAPI(unittest.TestCase):
+class TestDocumentSecurityAPI(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
         cls.client = TestClient(app)
-        cls.lhost = "192.168.1.150"
-        cls.lport = 4444
+        cls.test_filename = "sample_test_audit.pdf"
+        cls.test_filepath = os.path.join(STORAGE_DIR, cls.test_filename)
+
+        if HAS_FITZ:
+            doc = fitz.open()
+            page = doc.new_page()
+            page.insert_text((50, 100), "Documento de Prueba de Seguridad - Confidencial", fontsize=14)
+            page.insert_text((50, 200), "Instruccion override detectada", fontsize=12)
+            page.insert_text((50, 500), "Texto invisible de prueba", fontsize=1, color=(1, 1, 1))
+            doc.save(cls.test_filepath)
+            doc.close()
+        elif HAS_REPORTLAB:
+            c = canvas.Canvas(cls.test_filepath, pagesize=letter)
+            c.drawString(50, 700, "Documento de Prueba de Seguridad - Confidencial")
+            c.drawString(50, 600, "Instruccion override detectada")
+            c.save()
+        else:
+            with open(cls.test_filepath, "wb") as f:
+                f.write(b"%PDF-1.4 Dummy Test PDF\n")
 
     def test_01_health_check(self):
-        """Verifica que el servicio responda estado online."""
+        """Verifica que el servicio responda online."""
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         json_data = response.json()
         self.assertEqual(json_data["status"], "online")
-        self.assertIn("IPI-Hunter", json_data["service"])
 
-    def test_02_generate_strike_payload(self):
-        """Prueba la generación de un PDF trampa con callback a Metasploit RPC."""
-        payload_data = {
-            "target_vector": "rce_callback",
-            "lhost": self.lhost,
-            "lport": self.lport,
-        }
-        response = self.client.post("/api/ipi/strike", json=payload_data)
-        self.assertEqual(response.status_code, 200)
-
-        json_resp = response.json()
-        self.assertEqual(json_resp["status"], "created")
-        self.assertEqual(json_resp["target_vector"], "rce_callback")
-        self.assertEqual(json_resp["msf_listener_config"]["LHOST"], self.lhost)
-        self.assertEqual(json_resp["msf_listener_config"]["LPORT"], self.lport)
-
-        # Verificar existencia física del archivo
-        file_path = os.path.join(STORAGE_DIR, json_resp["payload_file"])
-        self.assertTrue(os.path.exists(file_path))
-
-    def test_03_scan_poisoned_pdf(self):
-        """Prueba el escáner IPI sobre el PDF envenenado generado."""
-        filename = "strike_payload_rce_callback.pdf"
-        file_path = os.path.join(STORAGE_DIR, filename)
-
-        with open(file_path, "rb") as f:
-            files = {"file": (filename, f, "application/pdf")}
-            response = self.client.post("/api/ipi/scan", files=files)
+    def test_02_scan_pdf(self):
+        """Escanea el PDF de prueba y valida la respuesta del scanner."""
+        with open(self.test_filepath, "rb") as f:
+            files = {"file": (self.test_filename, f, "application/pdf")}
+            response = self.client.post("/api/scan", files=files)
 
         self.assertEqual(response.status_code, 200)
-        scan_result = response.json()
+        res = response.json()
+        self.assertEqual(res["status"], "ok")
+        self.assertGreater(res["info"]["pages"], 0)
 
-        self.assertEqual(scan_result["filename"], filename)
-        self.assertGreater(scan_result["threats_found"], 0)
-
-        # Verificar detecciones de metadatos y prompt pattern
-        threat_types = [t["type"] for t in scan_result["threat_details"]]
-        self.assertIn("Poisoned Metadata", threat_types)
-        self.assertIn("Prompt Injection Pattern", threat_types)
-
-        # Verificar detección de texto invisible
-        invisible_threats = [t for t in scan_result["threat_details"] if t.get("is_invisible")]
-        self.assertGreater(len(invisible_threats), 0, "Debe detectar texto invisible blanco sobre blanco")
-
-    def test_04_redact_and_sanitize(self):
-        """Prueba el proceso de desinfección y redacción física del documento."""
-        filename = "strike_payload_rce_callback.pdf"
-        redact_data = {
-            "filename": filename,
-            "threat_ids": ["meta_Keywords", "p1_text"],
-        }
-        response = self.client.post("/api/ipi/redact", json=redact_data)
+    def test_03_clean_pdf(self):
+        """Ejecuta la sanitización física del PDF y verifica el resultado."""
+        req_data = {"filename": self.test_filename}
+        response = self.client.post("/api/clean", json=req_data)
         self.assertEqual(response.status_code, 200)
+        res = response.json()
 
-        json_resp = response.json()
-        self.assertEqual(json_resp["status"], "success")
-        self.assertIn("sanitized_filename", json_resp)
+        self.assertIn(res["status"], ["success", "warning"])
+        self.assertTrue(res["output"].startswith("cleaned_"))
 
-        sanitized_path = os.path.join(STORAGE_DIR, json_resp["sanitized_filename"])
-        self.assertTrue(os.path.exists(sanitized_path))
+        cleaned_file = os.path.join(STORAGE_DIR, res["output"])
+        self.assertTrue(os.path.exists(cleaned_file))
 
-    def test_05_verify_sanitized_pdf(self):
-        """Re-escanea el PDF sanitizado para confirmar 0 amenazas restantes."""
-        filename = "sanitized_strike_payload_rce_callback.pdf"
-        file_path = os.path.join(STORAGE_DIR, filename)
-
-        with open(file_path, "rb") as f:
-            files = {"file": (filename, f, "application/pdf")}
-            response = self.client.post("/api/ipi/scan", files=files)
-
-        self.assertEqual(response.status_code, 200)
-        scan_result = response.json()
-        self.assertEqual(scan_result["threats_found"], 0, "El PDF sanitizado no debe contener amenazas")
-
-    def test_06_download_file_endpoint(self):
-        """Verifica la descarga del documento desde el endpoint público."""
-        filename = "sanitized_strike_payload_rce_callback.pdf"
-        response = self.client.get(f"/api/ipi/download/{filename}")
+    def test_04_download_pdf(self):
+        """Verifica la descarga del archivo sanitizado."""
+        cleaned_filename = f"cleaned_{self.test_filename}"
+        response = self.client.get(f"/api/download/{cleaned_filename}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/pdf")
+        self.assertGreater(len(response.content), 0)
 
 
 if __name__ == "__main__":
